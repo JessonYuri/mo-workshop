@@ -50,6 +50,10 @@ type menuApp struct {
 func runMenuApp() error {
 	menuSetTitle("心灵终结 · 联机版本管家")
 	enableVT()
+	// 备用屏幕不写入滚动历史：Windows Terminal 右侧不会出现滚动条，
+	// 退出时自动恢复原来的屏幕内容。
+	fmt.Print("\x1b[?1049h")
+	defer fmt.Print("\x1b[?1049l")
 
 	// 菜单按可见字符网格排版；Windows Terminal 下不强制改窗口大小。
 	cols, rows := consoleViewport()
@@ -308,8 +312,17 @@ func menuRepaintRow(y int, draw func()) {
 }
 
 func (m *menuApp) frame() {
-	fmt.Print("\x1b[2J\x1b[H") // 每次状态变化先清屏
-	menuDrawLine = 0           // 清屏后重新从屏幕第 0 行开始计数
+	m.drawFrame(true)
+}
+
+// drawFrame 重画整页。clear=false 时只把光标移回左上角逐行覆盖，不整屏
+// 清屏，用于键盘上下移动导致的滚动重绘，避免闪一下黑屏。
+func (m *menuApp) drawFrame(clear bool) {
+	if clear {
+		fmt.Print("\x1b[2J")
+	}
+	fmt.Print("\x1b[H")
+	menuDrawLine = 0 // 从屏幕第 0 行开始计数
 
 	left := "╭─ 心灵终结 · 联机版本管家"
 	right := "esc ─╮"
@@ -421,8 +434,8 @@ func (m *menuApp) selectList(title string, items, descs []string, initial int, a
 	var rowItem map[int]int
 	top := 0
 
-	render := func() {
-		m.frame()
+	render := func(clear bool) {
+		m.drawFrame(clear)
 		menuTitleLine(title, "esc")
 		rowsY = map[int]int{}   // 可见项下标 -> 绘制时的屏幕行 Y
 		rowItem = map[int]int{} // 屏幕行 Y -> 可见项下标
@@ -448,7 +461,28 @@ func (m *menuApp) selectList(title string, items, descs []string, initial int, a
 		}
 		menuFooter()
 	}
-	render()
+
+	// 移动选中项：同一屏内只重画旧行和新行（和悬停一样不闪）；
+	// 需要滚动时才整页覆盖重画，且不清屏。
+	drawItem := func(i int, selected bool) {
+		if selected {
+			menuSelectedRow("", items[i], menuDesc(descs, i))
+		} else {
+			menuPlainRow("", items[i], menuDesc(descs, i))
+		}
+	}
+	moveSel := func(old, new int) {
+		if old == new || old < 0 || new < 0 || old >= len(items) || new >= len(items) {
+			return
+		}
+		if menuListTop(new, len(items)) != top {
+			render(false)
+			return
+		}
+		menuRepaintRow(rowsY[old], func() { drawItem(old, false) })
+		menuRepaintRow(rowsY[new], func() { drawItem(new, true) })
+	}
+	render(true)
 
 	for {
 		k, err := readMenuKey()
@@ -460,18 +494,8 @@ func (m *menuApp) selectList(title string, items, descs []string, initial int, a
 			// 鼠标悬停：只高亮该项，不进入；同一屏内只重画两行。
 			if _, my, ok := menuMousePos(k); ok {
 				if idx, hit := rowItem[my]; hit && idx != sel {
-					old := sel
+					moveSel(sel, idx)
 					sel = idx
-					if menuListTop(sel, len(items)) == top {
-						menuRepaintRow(rowsY[old], func() {
-							menuPlainRow("", items[old], menuDesc(descs, old))
-						})
-						menuRepaintRow(rowsY[sel], func() {
-							menuSelectedRow("", items[sel], menuDesc(descs, sel))
-						})
-					} else {
-						render()
-					}
 				}
 			}
 		case "mclick", "mouse":
@@ -487,22 +511,26 @@ func (m *menuApp) selectList(title string, items, descs []string, initial int, a
 			return sel
 		case "up":
 			if len(items) > 0 {
+				old := sel
 				sel = (sel - 1 + len(items)) % len(items)
+				moveSel(old, sel)
 			}
-			render()
 		case "down":
 			if len(items) > 0 {
+				old := sel
 				sel = (sel + 1) % len(items)
+				moveSel(old, sel)
 			}
-			render()
 		case "home":
+			old := sel
 			sel = 0
-			render()
+			moveSel(old, sel)
 		case "end":
 			if len(items) > 0 {
+				old := sel
 				sel = len(items) - 1
+				moveSel(old, sel)
 			}
-			render()
 		case "enter":
 			if len(items) == 0 {
 				return -1
@@ -547,8 +575,9 @@ func (m *menuApp) multiSelect(title string, items, descs []string) []int {
 		return n
 	}
 
-	render := func() {
-		m.frame()
+	var countRow int
+	render := func(clear bool) {
+		m.drawFrame(clear)
 		menuTitleLine(title, "esc")
 		menuDarkLine("  %s空格%s 勾选 / 取消   %s点击勾选%s / 取消   %sEnter%s 确认",
 			menuWhite, tDim, menuWhite, tDim, menuWhite, tDim)
@@ -574,10 +603,40 @@ func (m *menuApp) multiSelect(title string, items, descs []string) []int {
 				menuDarkLine("  %s⋮ 下方还有 %d 项%s", tDim, len(items)-top-menuRows, "")
 			}
 		}
+		countRow = menuDrawLine
 		menuDarkLine("  %s已勾选 %d 项%s", tYellow, countChecked(), "")
 		menuFooter()
 	}
-	render()
+
+	drawItem := func(i int, selected bool) {
+		if selected {
+			menuSelectedRow(mark(i), items[i], menuDesc(descs, i))
+		} else {
+			menuPlainRow(mark(i), items[i], menuDesc(descs, i))
+		}
+	}
+	redrawCount := func() {
+		menuRepaintRow(countRow, func() {
+			menuDarkLine("  %s已勾选 %d 项%s", tYellow, countChecked(), "")
+		})
+	}
+	moveSel := func(old, new int) {
+		if old == new || old < 0 || new < 0 || old >= len(items) || new >= len(items) {
+			return
+		}
+		if menuListTop(new, len(items)) != top {
+			render(false)
+			return
+		}
+		menuRepaintRow(rowsY[old], func() { drawItem(old, false) })
+		menuRepaintRow(rowsY[new], func() { drawItem(new, true) })
+	}
+	toggle := func(i int) {
+		checked[i] = !checked[i]
+		menuRepaintRow(rowsY[i], func() { drawItem(i, i == sel) })
+		redrawCount()
+	}
+	render(true)
 
 	for {
 		k, err := readMenuKey()
@@ -589,18 +648,8 @@ func (m *menuApp) multiSelect(title string, items, descs []string) []int {
 			// 悬停：只高亮，不勾选；同一屏内只重画两行。
 			if _, my, ok := menuMousePos(k); ok {
 				if idx, hit := rowItem[my]; hit && idx != sel {
-					old := sel
+					moveSel(sel, idx)
 					sel = idx
-					if menuListTop(sel, len(items)) == top {
-						menuRepaintRow(rowsY[old], func() {
-							menuPlainRow(mark(old), items[old], menuDesc(descs, old))
-						})
-						menuRepaintRow(rowsY[sel], func() {
-							menuSelectedRow(mark(sel), items[sel], menuDesc(descs, sel))
-						})
-					} else {
-						render()
-					}
 				}
 			}
 		case "mclick", "mouse":
@@ -610,38 +659,42 @@ func (m *menuApp) multiSelect(title string, items, descs []string) []int {
 			}
 			if _, my, ok := menuMousePos(k); ok {
 				if idx, hit := rowItem[my]; hit {
-					sel = idx
+					if idx != sel {
+						moveSel(sel, idx)
+						sel = idx
+					}
 				}
 			}
-			checked[sel] = !checked[sel]
-			render()
+			toggle(sel)
 		case "up":
 			if len(items) > 0 {
+				old := sel
 				sel = (sel - 1 + len(items)) % len(items)
+				moveSel(old, sel)
 			}
-			render()
 		case "down":
 			if len(items) > 0 {
+				old := sel
 				sel = (sel + 1) % len(items)
+				moveSel(old, sel)
 			}
-			render()
 		case "home":
+			old := sel
 			sel = 0
-			render()
+			moveSel(old, sel)
 		case "end":
 			if len(items) > 0 {
+				old := sel
 				sel = len(items) - 1
+				moveSel(old, sel)
 			}
-			render()
 		case "space":
 			if len(items) > 0 {
-				checked[sel] = !checked[sel]
+				toggle(sel)
 			}
-			render()
 		case "char":
 			if k.Rune == ' ' && len(items) > 0 {
-				checked[sel] = !checked[sel]
-				render()
+				toggle(sel)
 			}
 		case "enter":
 			out := make([]int, 0, len(checked))
