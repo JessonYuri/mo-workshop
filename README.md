@@ -51,19 +51,6 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o b
 GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o build/mo-workshop .
 ```
 
-Windows 安装包使用 NSIS 构建。将自己生成的 `connection.json`、`installer/使用说明.txt`、`vendor/LICENSE.txt` 复制到 `build`，然后运行：
+把构建出的可执行文件连同自己生成的 `connection.json` 放进游戏目录即可，无需安装包。运行时也可用 `--game` 指定游戏目录，例如 `MO-Workshop.exe --game "D:\Game\Mental Omega" status`；任一平台可调用客户端的 `check` 命令测试服务连接。
 
-```sh
-makensis -DOUTPUT="$PWD/build/MO-Workshop-Setup.exe" -DPAYLOAD="$PWD/build" installer/windows.nsi
-```
-
-双击安装包后可选管家安装位置。运行时用 `--game` 指定游戏目录，例如 `MO-Workshop.exe --game "D:\Game\Mental Omega" status`。Mac 版可把二进制、连接配置和 `installer/启动版本管家.command` 放进同一目录。任一平台可调用客户端的 `check` 命令测试服务连接。
-
-本仓库提供工具源码。游戏本体、已有玩法库、安装包和群连接配置由各组自行准备。第三方 JSZip 许可见 [vendor/LICENSE.txt](vendor/LICENSE.txt)。
-
-## 验证
-
-```sh
-python3 -m unittest discover -s server
-go test ./...
-```
+本仓库只提供客户端与服务端源码。游戏本体、玩法库和群连接配置由各组自行准备。

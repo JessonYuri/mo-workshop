@@ -18,7 +18,7 @@ import (
 	"unicode/utf8"
 )
 
-const baseHashBlock = 8 << 20 // seed.py / manager.js hash body files in 8 MiB blocks
+const baseHashBlock = 8 << 20 // seed.py hashes body files in 8 MiB blocks
 
 // 只遍历这些相对目录（大小写不敏感），其余目录一概跳过。
 var scanDirs = map[string]bool{
@@ -118,7 +118,7 @@ func hashFile(path string) (string, error) {
 }
 
 // baseHashFile 按 8 MiB 分块：每块 sha256，摘要拼接后再 sha256。
-// 与 seed.py 的 base_hash 和 manager.js 的 baseHash 完全一致。
+// 与 seed.py 的 base_hash 完全一致。
 func baseHashFile(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -392,7 +392,7 @@ func scanBase(p string) bool {
 	return k == "gamemd.exe" || k == "ares.dll" || k == "syringe.exe"
 }
 
-// scanSafePath 对应 hub.py 的 shared()/manager.js 的 safePath：长度与文件名限制。
+// scanSafePath 对应 hub.py 的 shared()：长度与文件名限制。
 func scanSafePath(p string) bool {
 	if utf8.RuneCountInString(p) > 480 {
 		return false
