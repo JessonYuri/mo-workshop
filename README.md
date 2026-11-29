@@ -1,6 +1,28 @@
 # 心灵终结联机版本管家
 
-给固定群友自托管的 Mental Omega 3.3.6 玩法库。玩家选择现有游戏目录和群里约好的 tag，核对预览后同步文件。房主可以组合玩法，处理冲突并发布带时间的 tag。每个 tag 固定已合成的 Git 快照，方便回到以前的对局版本。
+给固定群友自托管的 Mental Omega 3.3.6 玩法库。客户端是**终端菜单程序**，直接读写游戏目录，不依赖浏览器（浏览器在 Windows 上拒绝通过文件 API 写入 `.ini` 文件）。玩家在菜单里点选 tag、核对预览后同步文件。房主可以组合玩法，处理冲突并发布带时间的 tag。每个 tag 固定已合成的 Git 快照，方便回到以前的对局版本。
+
+## 客户端用法
+
+把可执行文件和 `connection.json` 一起放进游戏目录（即 `gamemd.exe` 所在目录）。双击运行后：
+
+- **EXE 所在目录自动作为游戏目录**，无需选择或输入
+- 鼠标**悬停即高亮**，**单击或 Enter** 进入；`Esc` 返回
+- 底部常驻按键提示，全流程不需要输入任何命令
+
+> Windows Terminal 也能用鼠标悬停：它不转发鼠标移动事件，程序启动后会在自己的窗口里快速点击两次，自动标定屏幕像素与字符格的对应关系，随即把光标放回原处。经典控制台则直接上报鼠标移动，无需标定。窗口移动后再次点击即可自动对齐。
+
+也可以带参数运行以便脚本调用（默认游戏目录同样是 EXE 所在目录）：
+
+```sh
+MO-Workshop.exe status
+MO-Workshop.exe tags
+MO-Workshop.exe sync "周五对战" --yes
+MO-Workshop.exe verify
+MO-Workshop.exe undo
+```
+
+`mo-workshop help` 查看全部命令，包括保存改动、发布玩法、组合玩法、处理冲突、发布 tag 等。所有同步/安装都会在 `MO-Version-Local` 下自动备份，失败可回滚。
 
 - 创作者先「保存改动」，随后发布任意一次保存。可以建新包、更新自己的包，或发布别人的玩法副本供原作者采纳。
 - 共享范围包括规则、语言表、标准遭遇战地图及索引和玩法选项。MIX 和核心程序只核对指纹。受影响的共享文件在安装前备份到游戏目录下的 `MO-Version-Local`。
@@ -21,7 +43,7 @@ python3 server/workshop.py --home /path/to/workshop-data --port 23457
 
 ## 构建客户端
 
-需要 Go 1.23 或更新版本。客户端启动后在本机打开界面，Windows 10/11 x64 使用 Edge，Apple 芯片 Mac 使用 Chrome 或 Edge。
+需要 Go 1.23 或更新版本。客户端是命令行程序，无需浏览器或 Web 服务器。
 
 ```sh
 mkdir -p build
@@ -35,7 +57,7 @@ Windows 安装包使用 NSIS 构建。将自己生成的 `connection.json`、`in
 makensis -DOUTPUT="$PWD/build/MO-Workshop-Setup.exe" -DPAYLOAD="$PWD/build" installer/windows.nsi
 ```
 
-双击安装包后可选管家安装位置。打开管家后，使用「选择游戏目录」选游戏。Mac 版可把二进制、连接配置和 `installer/启动版本管家.command` 放进同一目录。任一平台可调用客户端的 `--check` 参数测试服务连接。
+双击安装包后可选管家安装位置。运行时用 `--game` 指定游戏目录，例如 `MO-Workshop.exe --game "D:\Game\Mental Omega" status`。Mac 版可把二进制、连接配置和 `installer/启动版本管家.command` 放进同一目录。任一平台可调用客户端的 `check` 命令测试服务连接。
 
 本仓库提供工具源码。游戏本体、已有玩法库、安装包和群连接配置由各组自行准备。第三方 JSZip 许可见 [vendor/LICENSE.txt](vendor/LICENSE.txt)。
 

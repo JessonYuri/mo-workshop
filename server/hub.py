@@ -2,7 +2,10 @@
 """Private Mental Omega version service. Python 3.11+, Git 2.38+."""
 import argparse
 import contextlib
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows has no fcntl; the in-process lock still covers writers
+    fcntl = None
 import hashlib
 import hmac
 import io
@@ -63,9 +66,13 @@ class Hub:
         return self.git('rev-parse','--verify',ref).stdout.decode().strip()
     @contextlib.contextmanager
     def writer(self):
-        with self.lock, (self.home/'write.lock').open('a') as lock:
-            fcntl.flock(lock,fcntl.LOCK_EX)
-            yield
+        with self.lock:
+            if fcntl is None:
+                yield
+                return
+            with (self.home/'write.lock').open('a') as lock:
+                fcntl.flock(lock,fcntl.LOCK_EX)
+                yield
     def ancestor(self,a,b):
         return self.git('merge-base','--is-ancestor',a,b,check=False).returncode == 0
     def proposals(self):

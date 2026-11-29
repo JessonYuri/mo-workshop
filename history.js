@@ -6,32 +6,31 @@ const History = (() => {
   const location = name => MO.META + '/' + name;
   async function json(root,path) {
     const f = await MO.getFile(root,location(path));
-    return f?.size ? JSON.parse(await f.text()) : null;
+    if(!f?.size)return null;
+    try{return JSON.parse((await f.text()).replace(/^\uFEFF/,''));}
+    catch(e){throw new Error('本地记录解析失败（'+path+'）：'+e.message);}
   }
   async function write(root,path,value) {
     await MO.put(root,location(path),JSON.stringify(value));
   }
   async function read(root) {
     const state = (await json(root,'state.json')) ?? empty();
-    if (state.baseline !== null) {
+    if (state.baseline != null) {
       await MO.validate(state.baseline);
       if (state.baseline.kind !== 'release') throw new Error('本地基准记录损坏。');
     }
-    if (state.undo !== null && !uuid(state.undo) || state.pending !== null && !uuid(state.pending))
+    if (state.undo != null && !uuid(state.undo) || state.pending != null && !uuid(state.pending))
       throw new Error('本地备份记录损坏。');
     return state;
   }
   async function locked(root,work,allowRecovery = false) {
+    // 互斥只靠浏览器 Web Locks；不再创建或访问 MO-Version-Local/lock 文件句柄。
+    // 本地记录本身已经通过 MO.getFile/MO.put 走本机桥。
     return navigator.locks.request('mo-group-workspace-v1',{ifAvailable:true},async lock => {
       if (!lock) throw new Error('另一个版本管家窗口正在操作，请稍后重试。');
-      const dir = await root.getDirectoryHandle(MO.META,{create:true});
-      const file = await dir.getFileHandle('lock',{create:true});
-      const writer = await file.createWritable({mode:'exclusive'});
-      try {
-        const state = await read(root);
-        if (state.pending && !allowRecovery) throw new Error('上次安装中断，请先点「恢复上次操作」。');
-        return await work(state);
-      } finally { await writer.abort(); }
+      const state = await read(root);
+      if (state.pending && !allowRecovery) throw new Error('上次安装中断，请先点「恢复上次操作」。');
+      return await work(state);
     });
   }
   async function fileHash(root,p) {
@@ -80,6 +79,17 @@ const History = (() => {
     const {m,blobs} = pkg;
     if (!steps.length && !state.tip && (state.baseline?.id === m.id && state.baseline.name === m.name)) return;
     const id = crypto.randomUUID(), path = 'backups/' + id + '/';
+    // Refresh the baseline right before backup. A game client can touch an INI
+    // between preview and apply, and an older preview may hold old:null for
+    // files the browser could not see. The journal still records what we back up.
+    for (const r of steps) {
+      const f = await MO.getFile(root,r.p), now = f ? await MO.hash(f) : null;
+      if (now !== r.old) {
+        MO.logEvent({event:'install-refresh-old',p:r.p,from:r.old,to:now});
+        r.old = now;
+      }
+    }
+    MO.logEvent({event:'install-start',commit:m.commit,steps:steps.map(r=>({p:r.p,old:r.old,h:r.h}))});
     for (const [i,r] of steps.entries()) {
       progress('备份 ' + r.p);
       const file = await MO.getFile(root,r.p);
@@ -94,6 +104,7 @@ const History = (() => {
     try {
       for (const r of steps) {
         progress('应用 ' + r.p);
+        MO.logEvent({event:'install-apply',p:r.p});
         if (await fileHash(root,r.p) !== r.old) throw new Error('文件已被其他程序修改：' + r.p);
         await MO.put(root,r.p,r.h === null ? null : blobs.get(MO.key(r.p)));
         if (await fileHash(root,r.p) !== r.h) throw new Error('写入后校验失败：' + r.p);

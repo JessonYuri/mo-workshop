@@ -7,6 +7,7 @@ class WorkshopTests(unittest.TestCase):
     def setUp(self):
         tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup);home=Path(tmp.name)
         work=home/'src'; subprocess.run(['git','init','-qb','master',str(work)],check=True)
+        (work/'.gitattributes').write_text('* -text\n',encoding='utf-8')
         self.original=b'[Tank]\r\nCost=700\r\nArmor=3\r\n'
         (work/'INI').mkdir();(work/'INI/MentalOmegaMaps.ini').write_bytes(b'[MultiMaps]\r\n')
         (work/'rulesmo.ini').write_bytes(self.original);(work/'base.json').write_text(json.dumps([dict(p='gamemd.exe',h='0'*64)]))

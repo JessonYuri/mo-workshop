@@ -21,17 +21,28 @@ const MO = (() => {
   const encoder = new TextEncoder();
   const isHash = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
   const fail = message => { throw new Error(message); };
+  // 文件名规则仍用于文件清单（manifest）校验，必须保持原样。
+  function nameOK(s) {
+    return typeof s === 'string' && s.length > 0 && s.length <= 220 &&
+      !/^[. ]|[. ]$|[<>:"\\|?*\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(s) &&
+      !/^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(\.|$)/i.test(s);
+  }
   function safePath(path) {
-    return typeof path === 'string' && path.length <= 480 && path.split('/').every(s =>
-      s.length && s.length <= 220 && !/^[. ]|[. ]$|[<>:"\\|?*\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(s)
-      && !/^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(\.|$)/i.test(s));
+    return typeof path === 'string' && path.length <= 480 && path.split('/').every(nameOK);
   }
   const isShared = p => safePath(p) && shared.some(re => re.test(key(p)));
   const isBase = p => safePath(p) && /^([^/]+\.mix|gamemd\.exe|ares\.dll|syringe\.exe)$/.test(key(p));
-  const compare = (a,b) => key(a.p) < key(b.p) ? -1 : key(a.p) > key(b.p) ? 1 : 0;
+  // Python sorts by Unicode code point; JS default sort uses UTF-16 code units.
+  // Compare by code point so manifest ids match the server for non-BMP filenames.
+  const compareText = (a,b) => {
+    const A=[...a].map(c=>c.codePointAt(0)), B=[...b].map(c=>c.codePointAt(0));
+    for(let i=0;i<Math.min(A.length,B.length);i++)if(A[i]!==B[i])return A[i]-B[i];
+    return A.length-B.length;
+  };
+  const compare = (a,b) => compareText(key(a.p),key(b.p));
   const sorted = rows => [...rows].sort(compare);
   const index = rows => new Map(rows.map(row => [key(row.p), row]));
-  const union = (a,b) => [...new Set([...a.keys(), ...b.keys()])].sort();
+  const union = (a,b) => [...new Set([...a.keys(), ...b.keys()])].sort(compareText);
   function named(name) {
     if (typeof name !== 'string' || !name.trim() || name.length > 100 || /[\u0000-\u001f]/.test(name)) fail('请填写 1～100 字的版本或改动名称。');
     return name.trim();
@@ -44,80 +55,125 @@ const MO = (() => {
     }
     return hash(new Blob(blocks));
   }
-  let directories=new WeakMap(), listings=new WeakMap();
-  async function findHandle(dir,part,directory,create=false) {
-    const get=name=>directory?dir.getDirectoryHandle(name):dir.getFileHandle(name);
-    try {return await get(part);}
-    catch(e){if(e.name!=='NotFoundError')throw e;}
-    let names=listings.get(dir);
-    if(!names){
-      names=new Map();
-      for await(const [name] of dir.entries())names.set(key(name),name);
-      listings.set(dir,names);
+
+  // ------------------------------------------------------------------
+  // 本机桥：所有游戏目录读写都交给本地 Go 进程的 /api/local/* 接口，
+  // 浏览器不再接触目录句柄（Windows 上浏览器拒绝写入 .ini）。
+  // ------------------------------------------------------------------
+  let rootConfigured = false;
+
+  const logEvent = o => { try { fetch('/log',{method:'POST',body:JSON.stringify({time:new Date().toISOString(),...o})}); } catch {} };
+
+  async function bridge(path, opts = {}) {
+    try {
+      return await fetch('/api/local/' + path, {
+        ...opts,
+        headers: {'X-MO-Client':'1', ...(opts.headers || {})}
+      });
+    } catch (e) {
+      fail('无法连接本机管家服务，请确认客户端正在运行：' + (e && e.message || e));
     }
-    const match=names.get(key(part));
-    if(match && match!==part){
-      try{return await get(match);}
-      catch(e){if(e.name!=='NotFoundError')throw e;names.delete(key(part));}
-    }
-    if(!create)return null;
-    const result=directory?await dir.getDirectoryHandle(part,{create:true}):await dir.getFileHandle(part,{create:true});
-    names.set(key(part),result.name);return result;
   }
-  async function parentOf(root,path,create=false) {
-    const parts=path.split('/'),name=parts.pop();let dir=root,prefix='';
-    let cache=directories.get(root);
-    if(!cache){cache=new Map();directories.set(root,cache);}
-    for(const part of parts){
-      prefix+='/'+key(part);
-      if(!cache.has(prefix)){
-        const item=await findHandle(dir,part,true,create);
-        if(!item)return {dir:null,name};
-        cache.set(prefix,item);
-      }
-      dir=cache.get(prefix);
+  async function bridgeError(res, message) {
+    let detail = '';
+    try { detail = (await res.text()).trim(); } catch {}
+    if (detail) {
+      try { const j = JSON.parse(detail); detail = (j && (j.error || j.message)) || detail; } catch {}
     }
-    return {dir,name};
+    fail(message + (detail ? '（' + detail + '）' : ''));
+  }
+  const relPath = (label, rel) => {
+    if (typeof rel !== 'string' || !rel) fail(label + '路径不能为空。');
+    return encodeURIComponent(rel);
+  };
+
+  // 调用 root 接口验证游戏目录；成功后记住已配置，供后续所有本地读写使用。
+  async function useGamePath(path) {
+    if (typeof path !== 'string' || !path.trim()) fail('请填写游戏目录的完整路径。');
+    const res = await bridge('root', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({path:path.trim()})
+    });
+    if (!res.ok) await bridgeError(res,'无法使用这个游戏目录。');
+    let info;
+    try { info = await res.json(); } catch (e) { fail('本机返回的目录信息无效，请重试。'); }
+    if (!info || info.ok === false)
+      fail('无法使用这个游戏目录：' + (info && (info.error || info.message) || '路径无效。'));
+    rootConfigured = true;
+    return info;
+  }
+  // 兼容旧界面里 MO.useNative(path) 的调用。
+  const useNative = useGamePath;
+
+  async function listDir(rel) {
+    const res = await bridge('entries?dir=' + encodeURIComponent(rel || ''));
+    if (res.status === 404) return [];
+    if (!res.ok) await bridgeError(res,'无法读取本机目录内容。');
+    let rows;
+    try { rows = await res.json(); } catch (e) { fail('本机目录内容格式无效，请重试。'); }
+    if (!Array.isArray(rows)) fail('本机目录内容格式无效，请重试。');
+    return rows;
+  }
+  async function readFile(rel) {
+    const p = relPath('读取', rel);
+    const res = await bridge('file?path=' + p);
+    if (res.status === 404) return null;
+    if (!res.ok) await bridgeError(res,'无法读取本机文件：' + rel);
+    try { return await res.blob(); }
+    catch (e) { fail('读取本机文件内容失败：' + rel + '。' + (e && e.message || e)); }
+  }
+  async function writeFile(rel, data) {
+    const p = relPath('写入', rel);
+    if (data == null) fail('写入内容不能为空。');
+    const res = await bridge('file?path=' + p, {
+      method:'POST',
+      headers:{'Content-Type':'application/octet-stream'},
+      body:data
+    });
+    if (!res.ok) await bridgeError(res,'无法写入本机文件：' + rel);
+  }
+  async function deleteFile(rel) {
+    const p = relPath('删除', rel);
+    const res = await bridge('file?path=' + p, {method:'DELETE'});
+    if (res.status === 404) return;
+    if (!res.ok) await bridgeError(res,'无法删除本机文件：' + rel);
+  }
+
+  async function checkRoot(root) {
+    // 若界面直接传了路径字符串，先按新接口配置本机桥；目录句柄参数一律忽略。
+    if (typeof root === 'string' && root.trim() && !rootConfigured) await useGamePath(root);
+    const entries = await listDir('');
+    const names = new Set(entries.filter(e => e && e.kind !== 'directory').map(e => key(e.name)));
+    if (!names.has('gamemd.exe') || !names.has('mentalomeclient.exe'))
+      fail('请选择含有 gamemd.exe 和 MentalOmegaClient.exe 的心灵终结游戏根目录。');
   }
   async function getFile(root, path) {
-    const {dir,name} = await parentOf(root,path);
-    const h = dir && await findHandle(dir,name,false);
-    return h ? h.getFile() : null;
-  }
-  async function save(handle, data) {
-    const writer = await handle.createWritable();
-    try { await writer.write(data); await writer.close(); }
-    catch (e) { try { await writer.abort(); } catch {} throw e; }
+    logEvent({event:'getFile',path});
+    return readFile(path);
   }
   async function put(root, path, data) {
-    const {dir,name} = await parentOf(root,path,data !== null);
-    if (!dir) return;
-    const h = await findHandle(dir,name,false,data !== null);
-    if (data === null) { if (h) await dir.removeEntry(h.name); }
-    else await save(h,data);
+    logEvent({event:'put',path,create:data!==null,size:data===null?null:(data.size??data.length)});
+    if (data === null) await deleteFile(path);
+    else await writeFile(path,data);
   }
-  async function checkRoot(root) {
-    for (const name of ['gamemd.exe','MentalOmegaClient.exe']) {
-      if (!await findHandle(root,name,false)) fail('请选择含有 gamemd.exe 和 MentalOmegaClient.exe 的心灵终结游戏根目录。');
-    }
-  }
+  // 保留旧导出名；现在第一个参数是需要写入的相对路径。
+  const save = writeFile;
+
   async function scan(root, progress = () => {}, withBase = true, gameRoot = true) {
-    directories=new WeakMap(); listings=new WeakMap();
     if (gameRoot) await checkRoot(root);
     const files = [], base = [], seen = new Set();
     let size = 0;
-    async function walk(dir, prefix) {
-      for await (const [name,h] of dir.entries()) {
-        const p = prefix + name, k = key(p);
-        if (h.kind === 'directory') {
-          if (folders.has(k)) await walk(h,p + '/');
-          continue;
-        }
+    async function walk(prefix) {
+      for (const e of await listDir(prefix)) {
+        const p = prefix + e.name, k = key(p);
+        if (e.kind === 'directory') { if (folders.has(k)) await walk(p + '/'); continue; }
         const managed = isShared(p);
         if (!managed && !(withBase && isBase(p))) continue;
-        if (seen.has(k)) fail('文件名在 Windows 上重名：' + p);
+        if (seen.has(k)) fail('文件名冲突：' + p);
         seen.add(k);
-        const f = await h.getFile();
+        const f = await readFile(p);
+        if (!f) fail('文件已不存在：' + p);
         progress(p);
         if (managed) {
           size += f.size;
@@ -126,8 +182,8 @@ const MO = (() => {
         } else base.push({p,h:await baseHash(f)});
       }
     }
-    await walk(root,'');
-    return {files: sorted(files), base: sorted(base)};
+    await walk('');
+    return {files:sorted(files),base:sorted(base)};
   }
   function changes(before, after) {
     const a = index(before), b = index(after);
@@ -197,7 +253,7 @@ const MO = (() => {
     if (baseDiff.length) fail('本体文件不同。请统一以下本体文件后重试：\n' + baseDiff.map(r => r.p).join('\n'));
     return changes(local.files,m.files);
   }
-  return {META,scan,checkRoot,key,hash,baseHash,changes,index,manifest,validate,unpackFiles,plan,save,getFile,put,rowsValid,isShared,isBase};
+  return {META,scan,checkRoot,key,hash,baseHash,changes,index,manifest,validate,unpackFiles,plan,save,getFile,put,rowsValid,isShared,isBase,logEvent,useGamePath,useNative,listDir,readFile,writeFile,deleteFile};
 })();
 
 if (typeof module !== 'undefined' && module.exports) module.exports = MO;

@@ -4,15 +4,27 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+def clean_line(line):
+    clean=line.removeprefix(b'\xef\xbb\xbf').strip()
+    if not clean or clean.startswith((b';',b'#')): return b''
+    # A semicolon only starts a comment at the start of a line or after
+    # whitespace.  Values such as "C:\path;name" must keep their semicolons.
+    return re.sub(rb'\s+[;#].*$',b'',clean).strip()
+
+def section_name(clean):
+    match=re.fullmatch(rb'\[([^\]]+)\]',clean)
+    return match[1].strip().lower() if match else None
+
 def sections(data):
     lines=data.splitlines(keepends=True)
     values={}; positions={}; ends={}; section=None; duplicates=set()
     for i,line in enumerate(lines):
-        clean=line.removeprefix(b'\xef\xbb\xbf').partition(b';')[0].strip()
-        match=re.fullmatch(rb'\[([^\]]+)\]',clean)
-        if match:
+        clean=clean_line(line)
+        if not clean: continue
+        name=section_name(clean)
+        if name is not None:
             if section is not None: ends[section]=i
-            section=match[1].strip().lower()
+            section=name
         elif section is not None and b'=' in clean:
             k,v=clean.split(b'=',1); pair=(section,k.strip().lower())
             if pair in values: duplicates.add(pair)
@@ -58,7 +70,7 @@ def merge_ini(base,left,right,answers):
         else:expected[pair]=c
     if conflicts:return None,conflicts
     if raw is not None and sections(raw)[1]==expected:return raw,[]
-    if not edits:return None,[]
+    if not edits:return left,[]   # semantic values agree; only comments/whitespace differ
     lines=list(cur[0]);insert={};new={};nl=b'\r\n' if b'\r\n' in left else b'\n'
     for pair,value in changes.items():
         if pair in cur[2]:
@@ -69,7 +81,8 @@ def merge_ini(base,left,right,answers):
             section=pair[0];line=inc[0][inc[2][pair]].rstrip(b'\r\n')+nl
             if section in cur[3]:insert.setdefault(cur[3][section],[]).append(line)
             else:
-                header=next(x for x in inc[0] if x.removeprefix(b'\xef\xbb\xbf').strip().partition(b';')[0].strip().lower()==b'['+section+b']')
+                header=next((x for x in inc[0] if section_name(clean_line(x))==section),None)
+                if header is None:continue
                 new.setdefault(section,[header.removeprefix(b'\xef\xbb\xbf').rstrip(b'\r\n')+nl]).append(line)
     out=bytearray()
     for i in range(len(lines)+1):

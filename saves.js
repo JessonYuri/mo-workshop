@@ -4,7 +4,9 @@ const Saves=(()=>{
   const uuid=id=>typeof id==='string' && /^[0-9a-f]{32}$/.test(id);
   const objects=hash=>MO.META+'/objects/'+hash;
   async function json(root,path){
-    const file=await MO.getFile(root,path);return file?.size ? JSON.parse(await file.text()) : null;
+    const file=await MO.getFile(root,path);if(!file?.size)return null;
+    try{return JSON.parse((await file.text()).replace(/^\uFEFF/,''));}
+    catch(e){throw Error('本地记录解析失败（'+path+'）：'+e.message);}
   }
   async function get(root,id){
     if(!uuid(id))throw Error('保存编号无效。');
@@ -13,16 +15,18 @@ const Saves=(()=>{
     MO.rowsValid(item.files,MO.isShared,false);MO.rowsValid(item.delta,MO.isShared,true);return item;
   }
   async function list(root){
-    let dir;
-    try{dir=await (await root.getDirectoryHandle(MO.META)).getDirectoryHandle('saves');}
-    catch(e){if(e.name==='NotFoundError')return [];throw e;}
+    // 本地保存目录改由本机桥枚举；本机桥把“目录不存在”报为 400，
+    // 这里按旧行为当作还没有保存记录。
+    let entries;
+    try{entries=await MO.listDir(folder);}
+    catch(e){if(/目录不存在/.test(e.message||''))return [];throw e;}
     const items=[];
-    for await(const [id,h] of dir.entries()){
-      if(h.kind==='directory' && uuid(id)){
-        const entry=await json(root,folder+id+'/info.json');if(entry)items.push(entry);
+    for(const entry of entries){
+      if(entry?.kind==='directory' && uuid(entry.name)){
+        const info=await json(root,folder+entry.name+'/info.json');if(info)items.push(info);
       }
     }
-    return items.sort((a,b)=>b.created.localeCompare(a.created));
+    return items.sort((a,b)=>String(b.created??'').localeCompare(String(a.created??'')));
   }
   async function capture(root,state,author,title,progress){
     if(!state.baseline?.commit)throw Error('先同步一个 tag，或登记已知的开发起点。');

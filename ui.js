@@ -1,18 +1,19 @@
 'use strict';
 const $=id=>document.getElementById(id);
-const supported=!!(window.showDirectoryPicker && crypto.subtle && navigator.locks);
-let root=null, state=null, remote=null, pending=null, busy=false, lastDir=null, saved=[];
+const supported=!!(crypto.subtle && navigator.locks);
+let root=null, state=null, remote=null, pending=null, busy=false, saved=[], serverDown=false;
 let conflict=null, intent=null, answers={}, workSelection=[], trialName='', actionRequest=null;
 const uuid=()=>crypto.randomUUID().replaceAll('-','');
 const nick=()=>{const s=$('nick').value.trim();if(!s)throw Error('先填一下你的群昵称。');return s;};
 function msg(s='',detail='',error=false){$('notice').textContent=s;$('notice').className=error?'bad':'';$('log').hidden=!detail;$('log').textContent=detail;}
+function status(){const server=serverDown?'未连接':remote?remote.mods.length+' 个玩法 · '+remote.tags.length+' 个固定快照':'连接中…';$('serverStatus').textContent='游戏目录：'+(root?.name||'未设置')+'　·　服务器：'+server;}
 let tick=0;
 function progress(s){if(performance.now()-tick>120){$('notice').textContent=s;tick=performance.now();}}
 function controls(){
   for(const b of document.querySelectorAll('button')) b.disabled=busy;
   for(const b of document.querySelectorAll('[data-game]')) b.disabled=busy||!root||!!state?.pending;
   $('verify').disabled ||= !state?.baseline;$('undo').disabled ||= !state?.undo;
-  $('recover').hidden=!state?.pending;$('pick').disabled ||= !supported;
+  $('recover').hidden=!state?.pending;
   $('apply').disabled ||= !pending;$('nick').disabled=busy;
   for(const el of document.querySelectorAll('select, input:not(#nick)'))el.disabled=busy;
 }
@@ -81,15 +82,15 @@ function renderOffers(){
 }
 async function reload(){
   const mods=remote?chosen('mods'):[],deps=remote?chosen('deps'):[],tag=$('tags').value;
-  const next=await api('status');if(next.format!==2)throw Error('服务器版本与客户端不匹配。');remote=next;
+  const next=await api('status');if(next.format!==2)throw Error('服务器版本与客户端不匹配。');remote=next;serverDown=false;
   options($('tags'),remote.tags,t=>stamp(t.created)+' · '+t.name,t=>t.id,tag);
-  modList('mods',mods);modList('deps',deps);tagInfo();publishing();renderOffers();
-  $('serverStatus').textContent=remote.mods.length+' 个玩法 · '+remote.tags.length+' 个固定快照';
+  modList('mods',mods);modList('deps',deps);tagInfo();publishing();renderOffers();status();
 }
 async function refreshGame(){
-  if(!root)return;state=await History.read(root);
+  if(!root){status();return;}state=await History.read(root);
   $('game').textContent=root.name+' ／ '+(state.baseline?title(state.baseline):'尚未登记版本');
   if(state.pending)msg('上次安装中断。请点「恢复中断的操作」。','',true);
+  status();
 }
 async function showSaves(){
   saved=await Saves.list(root);const select=$('saves'),old=select.value;
@@ -100,15 +101,17 @@ async function saveInfo(){
   const value=$('saves').value;
   $('saveInfo').hidden=!value;if(value && root){const s=await Saves.get(root,value);$('saveInfo').textContent=describe(s.delta);}
 }
-async function preference(handle){
-  const db=await new Promise((ok,no)=>{const q=indexedDB.open('mo-local-preferences',1);q.onupgradeneeded=()=>q.result.createObjectStore('folders');q.onsuccess=()=>ok(q.result);q.onerror=()=>no(q.error);});
-  try{return await new Promise((ok,no)=>{const tx=db.transaction('folders',handle?'readwrite':'readonly'),st=tx.objectStore('folders'),q=handle?st.put(handle,'game'):st.get('game');tx.oncomplete=()=>ok(q.result);tx.onabort=tx.onerror=()=>no(tx.error);});}finally{db.close();}
+async function choose(path){
+  const info=await MO.useGamePath(path);
+  root={name:path};localStorage.setItem('mo-native-path',path);
+  clearPreview();clearConflict();await refreshGame();await showSaves();status();
+  return info;
 }
-async function choose(dir){
-  await MO.checkRoot(dir);await History.read(dir);root=dir;lastDir=dir;clearPreview();$('resume').hidden=true;await refreshGame();await showSaves();
-}
-on('pick',async()=>{const dir=await showDirectoryPicker({id:'mo-game',mode:'readwrite'});await choose(dir);await preference(dir).catch(()=>{});msg('已选择游戏。可先识别现有版本，或选择约战 tag。');});
-on('resume',async()=>{if(await lastDir.requestPermission({mode:'readwrite'})!=='granted')throw Error('需要目录读写权限。');await choose(lastDir);});
+on('useNative',async()=>{
+  const p=$('nativePath').value.trim();if(!p)throw Error('请填写游戏目录的完整路径。');
+  const info=await choose(p);
+  msg('已使用游戏目录：'+(info?.name||p)+'。文件读写由本机管家直接完成，可以开始操作了。');
+});
 async function manifest(oid){return MO.validate(await api('manifest/'+oid));}
 async function preview(oid,name){
   clearPreview();const m=await manifest(oid),local=await MO.scan(root,progress),steps=MO.changes(local.files,m.files),baseDiff=MO.changes(local.base,m.base);
@@ -116,7 +119,7 @@ async function preview(oid,name){
   $('paths').textContent=describe(steps)||'共享文件已一致。';$('drift').textContent=baseDiff.length?'本机下列本体文件有差异，将保留原件；联机一致性需实测。\n'+baseDiff.map(r=>r.p).join('、'):'本体指纹一致。';
   if(MO.index(m.files).has('rulesmo.ini')){
     const config=await MO.getFile(root,'Resources/ClientDefinitions.ini');
-    if(config && /^ForbiddenFiles\s*=.*\brulesmo\.ini\b/im.test(await config.text())) $('drift').textContent+=' 当前游戏客户端将根目录 rulesmo.ini 列入限制；此玩法的原版大厅联机兼容性待确认。';
+    if(config && /^ForbiddenFiles\s*=.*\brulesmo\.ini\b/im.test((await config.text()).replace(/^\uFEFF/,''))) $('drift').textContent+=' 当前游戏客户端将根目录 rulesmo.ini 列入限制；此玩法的原版大厅联机兼容性待确认。';
   }
   $('preview').hidden=false;$('preview').scrollIntoView({block:'nearest'});msg('请核对预览。已有改动可先点「保存改动」。');
 }
@@ -165,7 +168,7 @@ on('publish',async()=>{
   const save=id?await Saves.upload(root,id,api,progress):null;
   const deps=chosen('deps');
   const request={author,mode,source,save,name,dependencies:deps};
-  const receiptKey=JSON.stringify(request);const previous=JSON.parse(sessionStorage.getItem('mo-publication')||'null');
+  const receiptKey=JSON.stringify(request);let previous=null;try{previous=JSON.parse(sessionStorage.getItem('mo-publication')||'null');}catch{}
   request.request=previous?.key===receiptKey?previous.id:uuid();sessionStorage.setItem('mo-publication',JSON.stringify({key:receiptKey,id:request.request}));
   const result=await api('publish',request);
   if(mode==='fork'&&$('sendOffer').checked&&mod(rev(source).mod).owner!==author){
@@ -220,8 +223,10 @@ $('nick').value=localStorage.getItem('mo-nick')||'';$('nick').onchange=()=>{loca
 $('tags').onchange=()=>{clearPreview();tagInfo();};$('mode').onchange=()=>publishing(true);
 $('source').onchange=()=>{const r=rev($('source').value);if(r){$('modName').value=r.name+($('mode').value==='fork'?' · 副本':'');modList('deps',r.dependencies);$('offerLabel').hidden=$('mode').value!=='fork'||mod(r.mod).owner===$('nick').value.trim();}};
 $('saves').onchange=()=>act(saveInfo);
-controls();
+controls();status();
 if(!supported)msg('请使用桌面 Microsoft Edge 或 Google Chrome 打开客户端窗口中显示的本机地址。','',true);
-else{
-  act(async()=>{await reload();lastDir=await preference().catch(()=>null);if(lastDir){if(await lastDir.queryPermission({mode:'readwrite'})==='granted')await choose(lastDir);else $('resume').hidden=false;}});
-}
+else act(async()=>{
+  try{await reload();}catch(e){serverDown=true;status();throw e;}
+  const savedPath=localStorage.getItem('mo-native-path');
+  if(savedPath)$('nativePath').value=savedPath;
+});

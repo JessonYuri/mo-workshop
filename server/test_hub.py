@@ -14,6 +14,7 @@ class BranchTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         home=Path(self.tmp.name); self.hub=Hub(home); work=home/'seed'
         subprocess.run(['git','init','-q','-b','master',str(work)],check=True)
+        (work/'.gitattributes').write_text('* -text\n',encoding='utf-8')
         (work/'INI').mkdir()
         (work/'INI/MentalOmegaMaps.ini').write_bytes(b'[MultiMaps]\r\n')
         self.original=b'[Tank]\r\nCost=7\r\n\r\n; a\r\n; b\r\n; c\r\n; d\r\n\r\n[Ship]\r\nArmor=3\r\n'

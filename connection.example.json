@@ -1,5 +1,0 @@
-{
-  "Server": "https://mo.example.com:23457",
-  "Certificate": "由管理员提供的 PEM 格式服务器证书",
-  "Token": "由管理员生成的群访问令牌"
-}
